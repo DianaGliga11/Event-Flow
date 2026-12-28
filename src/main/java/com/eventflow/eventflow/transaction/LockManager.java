@@ -2,7 +2,6 @@ package com.eventflow.eventflow.transaction;
 
 import org.springframework.stereotype.Component;
 
-import java.beans.IntrospectionException;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -26,8 +25,6 @@ public class LockManager {
      * @param transaction
      * @param resource
      * @param requestedType
-     * @throws IntrospectionException Request a READ or Write lock for a transaction
-     *                                A transaction waits if another transaction holds an incompatible lock
      */
     public synchronized void acquireLock(
             Transaction transaction,

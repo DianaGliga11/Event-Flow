@@ -5,220 +5,177 @@ import com.eventflow.eventflow.database.PostgresConnection;
 import com.eventflow.eventflow.transaction.*;
 import org.springframework.stereotype.Component;
 
-import javax.sql.XAConnection;
 import java.math.BigDecimal;
 import java.sql.*;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.ArrayDeque;
+import java.util.Deque;
 
 @Component
 public class TransactionCoordinator {
-    private final PostgresConnection postgresConnection;
-    private final MySqlConnection mySqlConnection;
+
+    private final PostgresConnection postgresConnectionProvider;
+    private final MySqlConnection mySqlConnectionProvider;
 
     private final TransactionManager transactionManager;
     private final LockManager lockManager;
-    private final UndoLog undoLog;
-
-    private final XaConnectionProvider xaConnectionProvider;
-    private final TwoPhaseCommitCoordinator twoPhaseCommitCoordinator;
 
     public TransactionCoordinator(
-            PostgresConnection postgresConnection,
-            MySqlConnection mySqlConnection,
+            PostgresConnection postgresConnectionProvider,
+            MySqlConnection mySqlConnectionProvider,
             TransactionManager transactionManager,
-            LockManager lockManager,
-            UndoLog undoLog,
-            XaConnectionProvider xaConnectionProvider,
-            TwoPhaseCommitCoordinator twoPhaseCommitCoordinator
+            LockManager lockManager
     ) {
-        this.postgresConnection = postgresConnection;
-        this.mySqlConnection = mySqlConnection;
+        this.postgresConnectionProvider = postgresConnectionProvider;
+        this.mySqlConnectionProvider = mySqlConnectionProvider;
         this.transactionManager = transactionManager;
         this.lockManager = lockManager;
-        this.undoLog = undoLog;
-        this.xaConnectionProvider = xaConnectionProvider;
-        this.twoPhaseCommitCoordinator = twoPhaseCommitCoordinator;
     }
-
 
     public PurchaseResult purchaseTicket(PurchaseRequest request) {
 
-        // 1. Start application-level transaction
+        // 1. Pornește tranzacția la nivel de aplicație
         Transaction transaction = transactionManager.beginTransaction();
         long transactionId = transaction.getId();
 
-        try {
+        // Stiva LIFO de operații compensatorii pentru această tranzacție
+        Deque<CompensationAction> compensationStack = new ArrayDeque<>();
 
-            // 2. Acquire application-level locks
+        try (
+                Connection postgres = postgresConnectionProvider.getConnection();
+                Connection mysql = mySqlConnectionProvider.getConnection()
+        ) {
+            // Fără tranzacții gestionate de BD: fiecare SQL se execută imediat
+            postgres.setAutoCommit(true);
+            mysql.setAutoCommit(true);
+
+            // 2. Achiziționează lock-urile (Strict 2PL)
+            // SELECT -> READ lock; INSERT/UPDATE/DELETE -> WRITE lock
             lockManager.acquireLock(
                     transaction,
-                    new LockResource("events",
-                            String.valueOf(request.eventId())),
+                    new LockResource("events", String.valueOf(request.eventId())),
                     LockType.READ
             );
 
             lockManager.acquireLock(
                     transaction,
-                    new LockResource("customers",
-                            String.valueOf(request.customerId())),
+                    new LockResource("customers", String.valueOf(request.customerId())),
                     LockType.READ
             );
 
             lockManager.acquireLock(
                     transaction,
-                    new LockResource("seats",
-                            String.valueOf(request.seatId())),
+                    new LockResource("seats", String.valueOf(request.seatId())),
                     LockType.WRITE
             );
 
-            XAConnection postgresXA =
-                    xaConnectionProvider.openPostgresConnection();
-
-            XAConnection mysqlXA;
-
-            try {
-                mysqlXA = xaConnectionProvider.openMysqlConnection();
-
-            } catch (Exception exception) {
-
-                try {
-                    postgresXA.close();
-                } catch (Exception closeException) {
-                    exception.addSuppressed(closeException);
-                }
-
-                throw exception;
-            }
-            // 4. Create unique Xids for both database branches
-            SimpleXid postgresXid =
-                    new SimpleXid(transactionId, "postgres");
-
-            SimpleXid mysqlXid =
-                    new SimpleXid(transactionId, "mysql");
-
-            // 5. Create distributed transaction
-            DistributedTransaction distributedTransaction =
-                    new DistributedTransaction(
-                            transactionId,
-                            postgresXA,
-                            mysqlXA,
-                            postgresXid,
-                            mysqlXid
-                    );
-
-            AtomicReference<PurchaseResult> purchaseResult =
-                    new AtomicReference<>();
-
-            twoPhaseCommitCoordinator.execute(
-                    distributedTransaction,
-                    (postgres, mysql) -> {
-
-                        validateEvent(postgres, request.eventId());
-
-                        validateCustomer(mysql, request.customerId());
-
-                        BigDecimal amount = getAvailableSeatPrice(
-                                postgres,
-                                request.eventId(),
-                                request.seatId()
-                        );
-
-                        long orderId = createOrder(
-                                mysql,
-                                request.customerId(),
-                                amount
-                        );
-
-                        // 8. MySQL: Create payment
-                        long paymentId = createPayment(
-                                mysql,
-                                orderId,
-                                amount
-                        );
-
-                        // 9. MySQL: Confirm order
-                        confirmOrder(mysql, orderId);
-
-                        // 10. PostgreSQL: Mark seat as sold
-                        updateSeatStatus(postgres, request.eventId(), request.seatId());
-                        // 11. PostgreSQL: Create ticket
-                        long ticketId = createTicket(
-                                postgres,
-                                request.eventId(),
-                                request.seatId(),
-                                orderId
-                        );
-
-                        // Prepare the result
-                        purchaseResult.set(
-                                new PurchaseResult(
-                                        orderId,
-                                        paymentId,
-                                        ticketId,
-                                        amount,
-                                        "confirmed"
-                                )
-                        );
-                    }
+            // 3. SELECT-uri (nu necesită operații compensatorii)
+            validateEvent(postgres, request.eventId());
+            validateCustomer(mysql, request.customerId());
+            BigDecimal amount = getAvailableSeatPrice(
+                    postgres,
+                    request.eventId(),
+                    request.seatId()
             );
 
-            // 12. XA transaction completed successfully.
-            // Finalize application-level transaction.
+            // 4. MySQL: INSERT ticket_orders -> compensare: DELETE
+            long orderId = createOrder(mysql, request.customerId(), amount);
+            compensationStack.push(() ->
+                    deleteById(
+                            mySqlConnectionProvider,
+                            "DELETE FROM ticket_orders WHERE order_id = ?",
+                            orderId
+                    )
+            );
+
+            // 5. MySQL: INSERT payments -> compensare: DELETE
+            long paymentId = createPayment(mysql, orderId, amount);
+            compensationStack.push(() ->
+                    deleteById(
+                            mySqlConnectionProvider,
+                            "DELETE FROM payments WHERE payment_id = ?",
+                            paymentId
+                    )
+            );
+
+            // 6. MySQL: UPDATE ticket_orders ('pending' -> 'confirmed') -> compensare: UPDATE înapoi la 'pending'
+            confirmOrder(mysql, orderId);
+            compensationStack.push(() ->
+                    revertOrderToPending(mySqlConnectionProvider, orderId)
+            );
+
+            // 7. PostgreSQL: UPDATE seats ('available' -> 'sold') -> compensare: UPDATE înapoi la 'available'
+            updateSeatStatus(postgres, request.eventId(), request.seatId());
+            compensationStack.push(() ->
+                    restoreSeat(postgresConnectionProvider, request.seatId())
+            );
+
+            // 8. PostgreSQL: INSERT tickets -> compensare: DELETE
+            long ticketId = createTicket(
+                    postgres,
+                    request.eventId(),
+                    request.seatId(),
+                    orderId
+            );
+            compensationStack.push(() ->
+                    deleteById(
+                            postgresConnectionProvider,
+                            "DELETE FROM tickets WHERE ticket_id = ?",
+                            ticketId
+                    )
+            );
+
+            // 9. Toate operațiile au reușit -> COMMIT la nivel de aplicație
             transactionManager.commitTransaction(transactionId);
 
             System.out.println(
-                    "[PURCHASE] Ticket purchased successfully. "
-                    + "Transaction ID: " + transactionId
+                    "[PURCHASE] Ticket purchased successfully. Transaction ID: " + transactionId
             );
 
-            return purchaseResult.get();
+            return new PurchaseResult(orderId, paymentId, ticketId, amount, "confirmed");
 
         } catch (Exception e) {
+            System.err.println("[PURCHASE] Transaction " + transactionId + " failed: " + e.getMessage());
 
-            System.err.println(
-                    "[PURCHASE] Transaction failed: " + e.getMessage()
-            );
+            // 10. Rulează operațiile compensatorii în ordine inversă (LIFO)
+            runCompensations(transactionId, compensationStack, e);
 
-            // A COMMIT decision may already have been persisted.
-            // Such a transaction must NOT be aborted.
-            if (e instanceof TwoPhaseCommitException
-                && ((TwoPhaseCommitException) e).isInDoubt()) {
-
-                System.err.println(
-                        "[PURCHASE] Transaction " + transactionId
-                        + " requires XA recovery."
-                );
-
-                throw new IllegalStateException(
-                        "Purchase outcome is uncertain. "
-                        + "The distributed transaction requires recovery.",
-                        e
-                );
-            }
-
-            // Abort only if the transaction has not been committed
-            // and is still active.
+            // Marchează tranzacția ca ABORTED
             if (transaction.isActive()) {
                 try {
                     transactionManager.abortTransaction(transactionId);
-
-                } catch (Exception rollbackException) {
-                    e.addSuppressed(rollbackException);
-
-                    System.err.println(
-                            "[PURCHASE] Application rollback failed: "
-                            + rollbackException.getMessage()
-                    );
+                } catch (Exception abortEx) {
+                    e.addSuppressed(abortEx);
                 }
             }
 
-            throw new IllegalStateException(
-                    "Ticket purchase failed.",
-                    e
-            );
+            throw new IllegalStateException("Ticket purchase failed.", e);
+
+        } finally {
+            // 11. Strict 2PL: lock-urile se eliberează DOAR la final (după COMMIT sau după ROLLBACK/compensări)
+            lockManager.releaseAllLocks(transaction);
         }
     }
 
+    private void runCompensations(long transactionId, Deque<CompensationAction> stack, Exception originalException) {
+        if (stack.isEmpty()) {
+            return;
+        }
+        System.out.println("[ROLLBACK] Running " + stack.size()
+                           + " compensating actions for transaction " + transactionId);
+
+        while (!stack.isEmpty()) {
+            CompensationAction action = stack.pop();
+            try {
+                action.compensate();
+            } catch (Exception compEx) {
+                originalException.addSuppressed(compEx);
+                System.err.println("[ROLLBACK] Compensation failed for tx "
+                                   + transactionId + ": " + compEx.getMessage());
+            }
+        }
+    }
+
+    // ==================== OPERAȚII SQL ====================
 
     private void validateEvent(Connection connection, long eventId) throws SQLException {
         String sql = """
@@ -228,12 +185,10 @@ public class TransactionCoordinator {
                 """;
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setLong(1, eventId);
-
             try (ResultSet resultSet = statement.executeQuery()) {
                 if (!resultSet.next()) {
                     throw new IllegalArgumentException("Event not found");
                 }
-
                 if (!"active".equals(resultSet.getString("status"))) {
                     throw new IllegalStateException("Event not active");
                 }
@@ -247,10 +202,8 @@ public class TransactionCoordinator {
                 FROM customers
                 WHERE customer_id = ?
                 """;
-
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setLong(1, customerId);
-
             try (ResultSet resultSet = statement.executeQuery()) {
                 if (!resultSet.next()) {
                     throw new IllegalArgumentException("Customer not found");
@@ -267,43 +220,29 @@ public class TransactionCoordinator {
                 AND event_id = ?
                 AND status = 'available'
                 """;
-
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setLong(1, seatId);
             statement.setLong(2, eventId);
-
             try (ResultSet resultSet = statement.executeQuery()) {
                 if (!resultSet.next()) {
                     throw new IllegalArgumentException("Seat is not available for this event");
                 }
-
                 return resultSet.getBigDecimal("price");
             }
         }
     }
 
-    private long createOrder(
-            Connection connection, long customerId, BigDecimal amount
-    ) throws SQLException {
-
+    private long createOrder(Connection connection, long customerId, BigDecimal amount) throws SQLException {
         String sql = """
-                INSERT INTO ticket_orders
-                (customer_id, total_amount, status)
+                INSERT INTO ticket_orders (customer_id, total_amount, status)
                 VALUES (?, ?, 'pending')
                 """;
-
-        try (PreparedStatement statement = connection.prepareStatement(
-                sql, Statement.RETURN_GENERATED_KEYS)) {
-
+        try (PreparedStatement statement = connection.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
             statement.setLong(1, customerId);
             statement.setBigDecimal(2, amount);
-
             statement.executeUpdate();
-
             long orderId = getGeneratedId(statement);
-
             System.out.println("[PURCHASE] Generated order ID: " + orderId);
-
             return orderId;
         }
     }
@@ -313,8 +252,7 @@ public class TransactionCoordinator {
                 INSERT INTO payments (order_id, amount, status)
                 VALUES (?, ?, 'completed')
                 """;
-        try (PreparedStatement statement =
-                     connection.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {   // <- flagul
+        try (PreparedStatement statement = connection.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
             statement.setLong(1, orderId);
             statement.setBigDecimal(2, amount);
             statement.executeUpdate();
@@ -327,43 +265,30 @@ public class TransactionCoordinator {
                 UPDATE ticket_orders
                 SET status = 'confirmed'
                 WHERE order_id = ?
-                and status = 'pending'
+                AND status = 'pending'
                 """;
-
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setLong(1, orderId);
-
             if (statement.executeUpdate() != 1) {
                 throw new SQLException("Could not confirm order");
             }
         }
     }
 
-    private void updateSeatStatus(
-            Connection connection,
-            long eventId,
-            long seatId
-    ) throws SQLException {
-
+    private void updateSeatStatus(Connection connection, long eventId, long seatId) throws SQLException {
         String sql = """
-            UPDATE seats
-            SET status = 'sold'
-            WHERE seat_id = ?
-            AND event_id = ?
-            AND status = 'available'
-            """;
-
+                UPDATE seats
+                SET status = 'sold'
+                WHERE seat_id = ?
+                AND event_id = ?
+                AND status = 'available'
+                """;
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setLong(1, seatId);
             statement.setLong(2, eventId);
-
             int rows = statement.executeUpdate();
-
             if (rows != 1) {
-                throw new SQLException(
-                        "Could not reserve seat " + seatId +
-                        ", rows affected = " + rows
-                );
+                throw new SQLException("Could not reserve seat " + seatId + ", rows affected = " + rows);
             }
         }
     }
@@ -373,8 +298,7 @@ public class TransactionCoordinator {
                 INSERT INTO tickets (event_id, seat_id, order_id, status)
                 VALUES (?, ?, ?, 'active')
                 """;
-        try (PreparedStatement statement =
-                     connection.prepareStatement(sql, new String[]{"ticket_id"})) {
+        try (PreparedStatement statement = connection.prepareStatement(sql, new String[]{"ticket_id"})) {
             statement.setLong(1, eventId);
             statement.setLong(2, seatId);
             statement.setLong(3, orderId);
@@ -384,16 +308,15 @@ public class TransactionCoordinator {
     }
 
     private long getGeneratedId(PreparedStatement statement) throws SQLException {
-
         try (ResultSet resultSet = statement.getGeneratedKeys()) {
-
             if (resultSet.next()) {
                 return resultSet.getLong(1);
             }
-
             throw new SQLException("No generated ID returned.");
         }
     }
+
+    // ==================== OPERAȚII COMPENSATORII ====================
 
     private void deleteById(Object connectionProvider, String sql, long id) throws Exception {
         Connection connection;
@@ -407,8 +330,25 @@ public class TransactionCoordinator {
 
         try (connection;
              PreparedStatement statement = connection.prepareStatement(sql)) {
+            connection.setAutoCommit(true);
             statement.setLong(1, id);
             statement.executeUpdate();
+            System.out.println("[COMPENSATE] Executed: " + sql + " (id=" + id + ")");
+        }
+    }
+
+    private void revertOrderToPending(MySqlConnection provider, long orderId) throws SQLException {
+        String sql = """
+                UPDATE ticket_orders
+                SET status = 'pending'
+                WHERE order_id = ?
+                """;
+        try (Connection connection = provider.getConnection();
+             PreparedStatement statement = connection.prepareStatement(sql)) {
+            connection.setAutoCommit(true);
+            statement.setLong(1, orderId);
+            statement.executeUpdate();
+            System.out.println("[COMPENSATE] Reverted order " + orderId + " to 'pending'");
         }
     }
 
@@ -418,11 +358,12 @@ public class TransactionCoordinator {
                 SET status = 'available'
                 WHERE seat_id = ?
                 """;
-
         try (Connection connection = provider.getConnection();
              PreparedStatement statement = connection.prepareStatement(sql)) {
+            connection.setAutoCommit(true);
             statement.setLong(1, seatId);
             statement.executeUpdate();
+            System.out.println("[COMPENSATE] Restored seat " + seatId + " to 'available'");
         }
     }
 }

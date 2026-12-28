@@ -9,35 +9,14 @@ import java.util.concurrent.atomic.AtomicLong;
 
 @Component
 public class TransactionManager {
-    private final AtomicLong transactionIdGenerator;
-
-    private final AtomicLong timestampGenerator = new AtomicLong();
-
+    private final AtomicLong transactionIdGenerator = new AtomicLong(0);
+    private final AtomicLong timestampGenerator = new AtomicLong(0);
     private final ConcurrentMap<Long, Transaction> transactions = new ConcurrentHashMap<>();
-
     private final LockManager lockManager;
 
-    private final UndoLog undoLog;
-
-
-    public TransactionManager(
-            LockManager lockManager,
-            UndoLog undoLog,
-            TransactionLog transactionLog
-    ) {
+    public TransactionManager(LockManager lockManager) {
         this.lockManager = lockManager;
-        this.undoLog = undoLog;
-
-        long lastTransactionId = transactionLog.getMaxTransactionId();
-
-        this.transactionIdGenerator = new AtomicLong(lastTransactionId);
-
-        System.out.println(
-                "[TRANSACTION] ID generator initialized. Last ID: "
-                + lastTransactionId
-        );
     }
-
 
     public Transaction beginTransaction() {
         long id = transactionIdGenerator.incrementAndGet();
@@ -46,8 +25,7 @@ public class TransactionManager {
         Transaction transaction = new Transaction(id, timestamp);
         transactions.put(id, transaction);
 
-        System.out.println("[TRANSACTION] Started: " + timestamp);
-
+        System.out.println("[TRANSACTION] Started ID=" + id + ", TS=" + timestamp);
         return transaction;
     }
 
@@ -59,38 +37,25 @@ public class TransactionManager {
         return transactions.values();
     }
 
-    public void commitTransaction(long id){
+    public void commitTransaction(long id) {
         Transaction transaction = getExistingTransaction(id);
-
-        undoLog.clear(id);
-
         transaction.setStatus(TransactionStatus.COMMITTED);
-
         lockManager.releaseAllLocks(transaction);
-
         System.out.println("[TRANSACTION] Committed: " + id);
     }
 
-    public void abortTransaction(long id){
+    public void abortTransaction(long id) {
         Transaction transaction = getExistingTransaction(id);
-
-        undoLog.rollback(id);
-
         transaction.setStatus(TransactionStatus.ABORTED);
-
         lockManager.releaseAllLocks(transaction);
-
         System.out.println("[TRANSACTION] Aborted: " + id);
     }
 
     private Transaction getExistingTransaction(long id) {
         Transaction transaction = transactions.get(id);
-
-        if(transaction == null) {
-            throw new IllegalArgumentException("Transaction not found " + id);
+        if (transaction == null) {
+            throw new IllegalArgumentException("Transaction not found: " + id);
         }
-
         return transaction;
     }
 }
-
