@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="ro">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>EventFlow — Sistem Tranzacțional Distribuit</title>
+    <style>
+        * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+        body {
+            margin: 0; padding: 24px;
+            background: #f4f6f9; color: #1e293b;
+        }
+        h1 { margin-top: 0; font-size: 1.6rem; color: #0f172a; }
+        .subtitle { color: #64748b; margin-top: -12px; margin-bottom: 24px; font-size: 0.95rem; }
+        .grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+            gap: 16px;
+        }
+        .card {
+            background: #fff;
+            border-radius: 10px;
+            padding: 16px;
+            box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
+            border: 1px solid #e2e8f0;
+        }
+        .card h3 { margin: 0 0 12px 0; font-size: 1.05rem; color: #0f172a; }
+        label { display: block; font-size: 0.8rem; color: #475569; margin-top: 8px; }
+        input {
+            width: 100%; padding: 7px 10px; margin-top: 3px;
+            border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.9rem;
+        }
+        button {
+            margin-top: 12px; width: 100%; padding: 9px;
+            border: none; border-radius: 6px; cursor: pointer;
+            font-weight: 600; font-size: 0.9rem;
+            background: #2563eb; color: white; transition: background 0.15s;
+        }
+        button:hover { background: #1d4ed8; }
+        button.danger { background: #dc2626; }
+        button.danger:hover { background: #b91c1c; }
+        button.secondary { background: #0f766e; }
+        button.secondary:hover { background: #0d9488; }
+        .console {
+            margin-top: 24px;
+            background: #0f172a; color: #e2e8f0;
+            padding: 16px; border-radius: 10px;
+            font-family: Consolas, monospace; font-size: 0.85rem;
+            white-space: pre-wrap; max-height: 280px; overflow-y: auto;
+        }
+        .badge {
+            display: inline-block; padding: 2px 8px; border-radius: 99px;
+            font-size: 0.72rem; background: #e0f2fe; color: #0369a1; margin-left: 6px;
+        }
+    </style>
+</head>
+<body>
+
+<h1>EventFlow <span class="badge">Strict 2PL + Compensări</span></h1>
+<p class="subtitle">Tranzacții distribuite pe MySQL (customers, ticket_orders, payments) &amp; PostgreSQL (events, seats, tickets)</p>
+
+<div class="grid">
+    <!-- 1. Purchase -->
+    <div class="card">
+        <h3>1. Cumpărare bilet</h3>
+        <label>Customer ID <input type="number" id="p_cust" value="1"></label>
+        <label>Event ID <input type="number" id="p_event" value="1"></label>
+        <label>Seat ID <input type="number" id="p_seat" value="4"></label>
+        <button onclick="callApi('/api/purchases', 'POST', {
+                customerId: +p_cust.value,
+                eventId: +p_event.value,
+                seatId: +p_seat.value
+            })">Cumpără bilet</button>
+    </div>
+
+    <!-- 2. Availability -->
+    <div class="card">
+        <h3>2. Disponibilitate (READ locks)</h3>
+        <label>Event ID <input type="number" id="a_event" value="1"></label>
+        <label>Customer ID <input type="number" id="a_cust" value="1"></label>
+        <button class="secondary" onclick="callGet(`/api/operations/availability?eventId=${a_event.value}&customerId=${a_cust.value}`)">
+            Verifică disponibilitate
+        </button>
+    </div>
+
+    <!-- 3. Swap Seat -->
+    <div class="card">
+        <h3>3. Schimbare loc</h3>
+        <label>Ticket ID <input type="number" id="s_ticket" value="1"></label>
+        <label>Event ID <input type="number" id="s_event" value="1"></label>
+        <label>Old Seat ID <input type="number" id="s_old" value="4"></label>
+        <label>New Seat ID <input type="number" id="s_new" value="3"></label>
+        <button onclick="callApi('/api/operations/swap-seat', 'POST', {
+                ticketId: +s_ticket.value,
+                eventId: +s_event.value,
+                oldSeatId: +s_old.value,
+                newSeatId: +s_new.value
+            })">Schimbă locul</button>
+    </div>
+
+    <!-- 4. Transfer Ticket -->
+    <div class="card">
+        <h3>4. Transfer bilet</h3>
+        <label>Ticket ID <input type="number" id="t_ticket" value="1"></label>
+        <label>Order ID <input type="number" id="t_order" value="16"></label>
+        <label>New Customer ID <input type="number" id="t_cust" value="2"></label>
+        <button onclick="callApi('/api/operations/transfer-ticket', 'POST', {
+                ticketId: +t_ticket.value,
+                orderId: +t_order.value,
+                newCustomerId: +t_cust.value
+            })">Transferă biletul</button>
+    </div>
+
+    <!-- 5. Refund Payment -->
+    <div class="card">
+        <h3>5. Rambursare plată</h3>
+        <label>Payment ID <input type="number" id="r_pay" value="1"></label>
+        <label>Order ID <input type="number" id="r_order" value="16"></label>
+        <label>Ticket ID <input type="number" id="r_ticket" value="1"></label>
+        <label>Seat ID <input type="number" id="r_seat" value="4"></label>
+        <button onclick="callApi('/api/operations/refund-payment', 'POST', {
+                paymentId: +r_pay.value,
+                orderId: +r_order.value,
+                ticketId: +r_ticket.value,
+                seatId: +r_seat.value
+            })">Rambursează plata</button>
+    </div>
+
+    <!-- 6. Cancel Ticket -->
+    <div class="card">
+        <h3>6. Anulare bilet</h3>
+        <label>Ticket ID <input type="number" id="c_ticket" value="1"></label>
+        <label>Order ID <input type="number" id="c_order" value="16"></label>
+        <label>Seat ID <input type="number" id="c_seat" value="4"></label>
+        <button onclick="callApi('/api/operations/cancel-ticket', 'POST', {
+                ticketId: +c_ticket.value,
+                orderId: +c_order.value,
+                seatId: +c_seat.value
+            })">Anulează biletul</button>
+    </div>
+
+    <!-- 7. Update Price -->
+    <div class="card">
+        <h3>7. Actualizare preț eveniment</h3>
+        <label>Event ID <input type="number" id="u_event" value="1"></label>
+        <label>Preț nou <input type="number" step="0.01" id="u_price" value="150.00"></label>
+        <button onclick="callApi('/api/operations/update-price', 'POST', {
+                eventId: +u_event.value,
+                newPrice: +u_price.value
+            })">Actualizează prețul</button>
+    </div>
+
+    <!-- 8. Monitor & Deadlock -->
+    <div class="card">
+        <h3>Monitorizare &amp; Deadlock</h3>
+        <button class="danger" onclick="callApi('/api/tx-monitor/test/deadlock', 'POST', {})">
+            Simulează Deadlock (T1 vs T2)
+        </button>
+        <button class="secondary" onclick="callGet('/api/tx-monitor/wait-for-graph')">
+            Vezi Wait-For Graph
+        </button>
+        <button class="secondary" onclick="callGet('/api/tx-monitor/locks/count')">
+            Nr. resurse blocate
+        </button>
+    </div>
+</div>
+
+<div class="console" id="output">Așteaptă o operație...</div>
+
+<script>
+    const out = document.getElementById('output');
+
+    function log(title, status, data) {
+        const time = new Date().toLocaleTimeString('ro-RO');
+        out.textContent = `[${time}] ${title} (HTTP ${status})\n` +
+            (typeof data === 'object' ? JSON.stringify(data, null, 2) : data) +
+            `\n\n` + out.textContent;
+    }
+
+    async function callApi(url, method, body) {
+        try {
+            const res = await fetch(url, {
+                method,
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body)
+            });
+            const text = await res.text();
+            let parsed;
+            try { parsed = JSON.parse(text); } catch { parsed = text; }
+            log(`${method} ${url}`, res.status, parsed);
+        } catch (err) {
+            log(`${method} ${url}`, 'ERR', err.message);
+        }
+    }
+
+    async function callGet(url) {
+        try {
+            const res = await fetch(url);
+            const text = await res.text();
+            let parsed;
+            try { parsed = JSON.parse(text); } catch { parsed = text; }
+            log(`GET ${url}`, res.status, parsed);
+        } catch (err) {
+            log(`GET ${url}`, 'ERR', err.message);
+        }
+    }
+</script>
+</body>
+</html>
