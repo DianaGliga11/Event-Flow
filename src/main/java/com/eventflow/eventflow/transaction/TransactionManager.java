@@ -9,7 +9,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 @Component
 public class TransactionManager {
-    private final AtomicLong transactionIdGenerator = new AtomicLong();
+    private final AtomicLong transactionIdGenerator;
 
     private final AtomicLong timestampGenerator = new AtomicLong();
 
@@ -19,10 +19,26 @@ public class TransactionManager {
 
     private final UndoLog undoLog;
 
-    public TransactionManager(LockManager lockManager, UndoLog undoLog) {
+
+    public TransactionManager(
+            LockManager lockManager,
+            UndoLog undoLog,
+            TransactionLog transactionLog
+    ) {
         this.lockManager = lockManager;
         this.undoLog = undoLog;
+
+        long lastTransactionId = transactionLog.getMaxTransactionId();
+
+        this.transactionIdGenerator = new AtomicLong(lastTransactionId);
+
+        System.out.println(
+                "[TRANSACTION] ID generator initialized. Last ID: "
+                + lastTransactionId
+        );
     }
+
+
     public Transaction beginTransaction() {
         long id = transactionIdGenerator.incrementAndGet();
         long timestamp = timestampGenerator.incrementAndGet();

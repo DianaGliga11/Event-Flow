@@ -50,7 +50,7 @@ public class SeatRepository {
                 select seat_id, event_id, seat_number, price, status
                 from seats
                 where event_id = ?
-                    and status = 'AVAILABLE'
+                    and status = 'available'
                 order by seat_number
                 """;
 

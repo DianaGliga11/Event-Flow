@@ -1,0 +1,9 @@
+
+POST http://localhost:8080/api/purchases
+Content-Type: application/json
+
+{
+  "customerId": 1,
+  "eventId": 1,
+  "seatId": 3
+}

@@ -121,10 +121,15 @@ public class LockManager {
      * @param requestedType
      * @return Check whether a requestes lock is compatible with the loks currently held by another transaction
      */
-    private boolean canGrantLock(long transactionId, LockResource resource, LockType requestedType) {
+
+    private boolean canGrantLock(
+            long transactionId,
+            LockResource resource,
+            LockType requestedType) {
+
         Map<Long, LockType> resourceLocks = locks.get(resource);
 
-        //No transaction holds a lock on this resource
+        // No transaction holds a lock on this resource.
         if (resourceLocks == null) {
             return true;
         }
@@ -133,13 +138,21 @@ public class LockManager {
             long holderId = entry.getKey();
             LockType heldType = entry.getValue();
 
-            //A transaction does not conflict with its own lock
+            // A transaction does not conflict with its own lock.
             if (holderId == transactionId) {
                 continue;
             }
-            //Other combinations are incompatible
-            return false;
+
+            // READ and READ locks are compatible.
+            boolean compatible =
+                    requestedType == LockType.READ
+                    && heldType == LockType.READ;
+
+            if (!compatible) {
+                return false;
+            }
         }
+
         return true;
     }
 
@@ -175,12 +188,14 @@ public class LockManager {
     /**
      * Returns the transactions holding incompatible locks on a resource
      */
+
     public synchronized Set<Long> getBlockingTransactionIds(
             Transaction transaction,
             LockResource resource,
-            LockType requestedType
-    ) {
+            LockType requestedType) {
+
         Set<Long> blockingTransactions = new HashSet<>();
+
         Map<Long, LockType> resourceLocks = locks.get(resource);
 
         if (resourceLocks == null) {
@@ -195,7 +210,11 @@ public class LockManager {
                 continue;
             }
 
-            boolean compatible = requestedType == LockType.READ && heldType == LockType.WRITE;
+            // Only READ-READ locks are compatible.
+            boolean compatible =
+                    requestedType == LockType.READ
+                    && heldType == LockType.READ;
+
             if (!compatible) {
                 blockingTransactions.add(holderId);
             }

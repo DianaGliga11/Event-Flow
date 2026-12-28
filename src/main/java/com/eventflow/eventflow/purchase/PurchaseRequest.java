@@ -1,4 +1,4 @@
-package com.eventflow.eventflow.puchase;
+package com.eventflow.eventflow.purchase;
 
 //class that only transports data
 public record PurchaseRequest(

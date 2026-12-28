@@ -1,4 +1,4 @@
-package com.eventflow.eventflow.puchase;
+package com.eventflow.eventflow.purchase;
 
 import java.math.BigDecimal;
 
