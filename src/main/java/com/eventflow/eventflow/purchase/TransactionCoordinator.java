@@ -9,6 +9,7 @@ import java.math.BigDecimal;
 import java.sql.*;
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.List;
 
 @Component
 public class TransactionCoordinator {
@@ -32,24 +33,18 @@ public class TransactionCoordinator {
     }
 
     public PurchaseResult purchaseTicket(PurchaseRequest request) {
-
-        // 1. Pornește tranzacția la nivel de aplicație
         Transaction transaction = transactionManager.beginTransaction();
         long transactionId = transaction.getId();
 
-        // Stiva LIFO de operații compensatorii pentru această tranzacție
         Deque<CompensationAction> compensationStack = new ArrayDeque<>();
 
         try (
                 Connection postgres = postgresConnectionProvider.getConnection();
                 Connection mysql = mySqlConnectionProvider.getConnection()
         ) {
-            // Fără tranzacții gestionate de BD: fiecare SQL se execută imediat
             postgres.setAutoCommit(true);
             mysql.setAutoCommit(true);
 
-            // 2. Achiziționează lock-urile (Strict 2PL)
-            // SELECT -> READ lock; INSERT/UPDATE/DELETE -> WRITE lock
             lockManager.acquireLock(
                     transaction,
                     new LockResource("events", String.valueOf(request.eventId())),
@@ -68,7 +63,6 @@ public class TransactionCoordinator {
                     LockType.WRITE
             );
 
-            // 3. SELECT-uri (nu necesită operații compensatorii)
             validateEvent(postgres, request.eventId());
             validateCustomer(mysql, request.customerId());
             BigDecimal amount = getAvailableSeatPrice(
@@ -77,7 +71,6 @@ public class TransactionCoordinator {
                     request.seatId()
             );
 
-            // 4. MySQL: INSERT ticket_orders -> compensare: DELETE
             long orderId = createOrder(mysql, request.customerId(), amount);
             compensationStack.push(() ->
                     deleteById(
@@ -87,7 +80,6 @@ public class TransactionCoordinator {
                     )
             );
 
-            // 5. MySQL: INSERT payments -> compensare: DELETE
             long paymentId = createPayment(mysql, orderId, amount);
             compensationStack.push(() ->
                     deleteById(
@@ -97,19 +89,16 @@ public class TransactionCoordinator {
                     )
             );
 
-            // 6. MySQL: UPDATE ticket_orders ('pending' -> 'confirmed') -> compensare: UPDATE înapoi la 'pending'
             confirmOrder(mysql, orderId);
             compensationStack.push(() ->
                     revertOrderToPending(mySqlConnectionProvider, orderId)
             );
 
-            // 7. PostgreSQL: UPDATE seats ('available' -> 'sold') -> compensare: UPDATE înapoi la 'available'
             updateSeatStatus(postgres, request.eventId(), request.seatId());
             compensationStack.push(() ->
                     restoreSeat(postgresConnectionProvider, request.seatId())
             );
 
-            // 8. PostgreSQL: INSERT tickets -> compensare: DELETE
             long ticketId = createTicket(
                     postgres,
                     request.eventId(),
@@ -124,7 +113,6 @@ public class TransactionCoordinator {
                     )
             );
 
-            // 9. Toate operațiile au reușit -> COMMIT la nivel de aplicație
             transactionManager.commitTransaction(transactionId);
 
             System.out.println(
@@ -136,10 +124,8 @@ public class TransactionCoordinator {
         } catch (Exception e) {
             System.err.println("[PURCHASE] Transaction " + transactionId + " failed: " + e.getMessage());
 
-            // 10. Rulează operațiile compensatorii în ordine inversă (LIFO)
             runCompensations(transactionId, compensationStack, e);
 
-            // Marchează tranzacția ca ABORTED
             if (transaction.isActive()) {
                 try {
                     transactionManager.abortTransaction(transactionId);
@@ -151,7 +137,6 @@ public class TransactionCoordinator {
             throw new IllegalStateException("Ticket purchase failed.", e);
 
         } finally {
-            // 11. Strict 2PL: lock-urile se eliberează DOAR la final (după COMMIT sau după ROLLBACK/compensări)
             lockManager.releaseAllLocks(transaction);
         }
     }
@@ -174,8 +159,6 @@ public class TransactionCoordinator {
             }
         }
     }
-
-    // ==================== OPERAȚII SQL ====================
 
     private void validateEvent(Connection connection, long eventId) throws SQLException {
         String sql = """
@@ -316,7 +299,85 @@ public class TransactionCoordinator {
         }
     }
 
-    // ==================== OPERAȚII COMPENSATORII ====================
+    public MultiPurchaseResult purchaseMultipleTickets(MultiPurchaseRequest request) {
+        if (request.seatIds() == null || request.seatIds().isEmpty()) {
+            throw new IllegalArgumentException("seatIds must not be empty");
+        }
+
+        List<Long> sortedSeatIds = request.seatIds().stream()
+                .distinct()
+                .sorted()
+                .toList();
+
+        Transaction transaction = transactionManager.beginTransaction();
+        long transactionId = transaction.getId();
+        Deque<CompensationAction> compensationStack = new ArrayDeque<>();
+
+        try (
+                Connection postgres = postgresConnectionProvider.getConnection();
+                Connection mysql = mySqlConnectionProvider.getConnection()
+        ) {
+            postgres.setAutoCommit(true);
+            mysql.setAutoCommit(true);
+
+            lockManager.acquireLock(transaction, new LockResource("events", String.valueOf(request.eventId())), LockType.READ);
+            lockManager.acquireLock(transaction, new LockResource("customers", String.valueOf(request.customerId())), LockType.READ);
+
+            for (Long seatId : sortedSeatIds) {
+                lockManager.acquireLock(transaction, new LockResource("seats", String.valueOf(seatId)), LockType.WRITE);
+            }
+
+            validateEvent(postgres, request.eventId());
+            validateCustomer(mysql, request.customerId());
+
+            BigDecimal totalAmount = BigDecimal.ZERO;
+            for (Long seatId : sortedSeatIds) {
+                totalAmount = totalAmount.add(getAvailableSeatPrice(postgres, request.eventId(), seatId));
+            }
+
+            long orderId = createOrder(mysql, request.customerId(), totalAmount);
+            compensationStack.push(() ->
+                    deleteById(mySqlConnectionProvider, "DELETE FROM ticket_orders WHERE order_id = ?", orderId));
+
+            long paymentId = createPayment(mysql, orderId, totalAmount);
+            compensationStack.push(() ->
+                    deleteById(mySqlConnectionProvider, "DELETE FROM payments WHERE payment_id = ?", paymentId));
+
+            confirmOrder(mysql, orderId);
+            compensationStack.push(() ->
+                    revertOrderToPending(mySqlConnectionProvider, orderId));
+
+            List<Long> ticketIds = new java.util.ArrayList<>();
+            for (Long seatId : sortedSeatIds) {
+                updateSeatStatus(postgres, request.eventId(), seatId);
+                compensationStack.push(() -> restoreSeat(postgresConnectionProvider, seatId));
+
+                long ticketId = createTicket(postgres, request.eventId(), seatId, orderId);
+                ticketIds.add(ticketId);
+                compensationStack.push(() ->
+                        deleteById(postgresConnectionProvider, "DELETE FROM tickets WHERE ticket_id = ?", ticketId));
+            }
+
+            transactionManager.commitTransaction(transactionId);
+            System.out.println("[MULTI-PURCHASE] Success. Tx ID: " + transactionId + ", tickets: " + ticketIds);
+
+            return new MultiPurchaseResult(orderId, paymentId, ticketIds, totalAmount, "confirmed");
+
+        } catch (Exception e) {
+            System.err.println("[MULTI-PURCHASE] Transaction " + transactionId + " failed: " + e.getMessage());
+            runCompensations(transactionId, compensationStack, e);
+            if (transaction.isActive()) {
+                try {
+                    transactionManager.abortTransaction(transactionId);
+                } catch (Exception abortEx) {
+                    e.addSuppressed(abortEx);
+                }
+            }
+            throw new IllegalStateException("Multi-ticket purchase failed: " + e.getMessage(), e);
+        } finally {
+            lockManager.releaseAllLocks(transaction);
+        }
+    }
 
     private void deleteById(Object connectionProvider, String sql, long id) throws Exception {
         Connection connection;

@@ -21,4 +21,10 @@ public class PurchaseController {
 
         return ResponseEntity.ok(result);
     }
+
+    @PostMapping("/multi")
+    public ResponseEntity<MultiPurchaseResult> purchaseMultipleTickets(@RequestBody MultiPurchaseRequest request) {
+        MultiPurchaseResult result = transactionCoordinator.purchaseMultipleTickets(request);
+        return ResponseEntity.ok(result);
+    }
 }

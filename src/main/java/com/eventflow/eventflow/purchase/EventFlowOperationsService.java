@@ -29,9 +29,6 @@ public class EventFlowOperationsService {
         this.lockManager = lockManager;
     }
 
-    /**
-     * Caz de utilizare 2: Anulare bilet (Postgres + MySQL)
-     */
     public String cancelTicket(CancelTicketRequest req) {
         Transaction tx = transactionManager.beginTransaction();
         Deque<CompensationAction> compensations = new ArrayDeque<>();
@@ -45,19 +42,16 @@ public class EventFlowOperationsService {
             lockManager.acquireLock(tx, new LockResource("seats", String.valueOf(req.seatId())), LockType.WRITE);
             lockManager.acquireLock(tx, new LockResource("ticket_orders", String.valueOf(req.orderId())), LockType.WRITE);
 
-            // 1. UPDATE ticket -> 'cancelled'
             String oldTicketStatus = getString(pg, "SELECT status FROM tickets WHERE ticket_id = ?", req.ticketId());
             executeUpdate(pg, "UPDATE tickets SET status = 'cancelled' WHERE ticket_id = ?", req.ticketId());
             compensations.push(() -> executeUpdateWithNewConn(postgresProvider,
                     "UPDATE tickets SET status = ? WHERE ticket_id = ?", oldTicketStatus, req.ticketId()));
 
-            // 2. UPDATE seat -> 'available'
             String oldSeatStatus = getString(pg, "SELECT status FROM seats WHERE seat_id = ?", req.seatId());
             executeUpdate(pg, "UPDATE seats SET status = 'available' WHERE seat_id = ?", req.seatId());
             compensations.push(() -> executeUpdateWithNewConn(postgresProvider,
                     "UPDATE seats SET status = ? WHERE seat_id = ?", oldSeatStatus, req.seatId()));
 
-            // 3. UPDATE order -> 'cancelled'
             String oldOrderStatus = getString(my, "SELECT status FROM ticket_orders WHERE order_id = ?", req.orderId());
             executeUpdate(my, "UPDATE ticket_orders SET status = 'cancelled' WHERE order_id = ?", req.orderId());
             compensations.push(() -> executeUpdateWithNewConn(mysqlProvider,
@@ -74,9 +68,6 @@ public class EventFlowOperationsService {
         }
     }
 
-    /**
-     * Caz de utilizare 3: Schimbare loc (Seat Swap)
-     */
     public String swapSeat(SwapSeatRequest req) {
         Transaction tx = transactionManager.beginTransaction();
         Deque<CompensationAction> compensations = new ArrayDeque<>();
@@ -93,17 +84,14 @@ public class EventFlowOperationsService {
                 throw new IllegalStateException("New seat is not available: " + req.newSeatId());
             }
 
-            // 1. Eliberează locul vechi
             executeUpdate(pg, "UPDATE seats SET status = 'available' WHERE seat_id = ?", req.oldSeatId());
             compensations.push(() -> executeUpdateWithNewConn(postgresProvider,
                     "UPDATE seats SET status = 'sold' WHERE seat_id = ?", req.oldSeatId()));
 
-            // 2. Ocupă locul nou
             executeUpdate(pg, "UPDATE seats SET status = 'sold' WHERE seat_id = ?", req.newSeatId());
             compensations.push(() -> executeUpdateWithNewConn(postgresProvider,
                     "UPDATE seats SET status = 'available' WHERE seat_id = ?", req.newSeatId()));
 
-            // 3. Actualizează biletul
             executeUpdate(pg, "UPDATE tickets SET seat_id = ? WHERE ticket_id = ?", req.newSeatId(), req.ticketId());
             compensations.push(() -> executeUpdateWithNewConn(postgresProvider,
                     "UPDATE tickets SET seat_id = ? WHERE ticket_id = ?", req.oldSeatId(), req.ticketId()));
@@ -119,9 +107,7 @@ public class EventFlowOperationsService {
         }
     }
 
-    /**
-     * Caz de utilizare 4: Transfer bilet către alt client (MySQL + Postgres)
-     */
+
     public String transferTicket(TransferTicketRequest req) {
         Transaction tx = transactionManager.beginTransaction();
         Deque<CompensationAction> compensations = new ArrayDeque<>();
@@ -135,7 +121,6 @@ public class EventFlowOperationsService {
             lockManager.acquireLock(tx, new LockResource("ticket_orders", String.valueOf(req.orderId())), LockType.WRITE);
             lockManager.acquireLock(tx, new LockResource("tickets", String.valueOf(req.ticketId())), LockType.WRITE);
 
-            // Verifică noul client
             getString(my, "SELECT customer_id FROM customers WHERE customer_id = ?", req.newCustomerId());
 
             long oldCustomerId = Long.parseLong(getString(my,
@@ -161,9 +146,6 @@ public class EventFlowOperationsService {
         }
     }
 
-    /**
-     * Caz de utilizare 5: Rambursare plată (Refund)
-     */
     public String refundPayment(RefundPaymentRequest req) {
         Transaction tx = transactionManager.beginTransaction();
         Deque<CompensationAction> compensations = new ArrayDeque<>();
@@ -178,7 +160,7 @@ public class EventFlowOperationsService {
             lockManager.acquireLock(tx, new LockResource("tickets", String.valueOf(req.ticketId())), LockType.WRITE);
             lockManager.acquireLock(tx, new LockResource("seats", String.valueOf(req.seatId())), LockType.WRITE);
 
-            executeUpdate(my, "UPDATE payments SET status = 'cancelled' WHERE payment_id = ?", req.paymentId());
+            executeUpdate(my, "UPDATE payments SET status = 'refunded' WHERE payment_id = ?", req.paymentId());
             compensations.push(() -> executeUpdateWithNewConn(mysqlProvider,
                     "UPDATE payments SET status = 'completed' WHERE payment_id = ?", req.paymentId()));
 
@@ -193,7 +175,6 @@ public class EventFlowOperationsService {
             executeUpdate(pg, "UPDATE seats SET status = 'available' WHERE seat_id = ?", req.seatId());
             compensations.push(() -> executeUpdateWithNewConn(postgresProvider,
                     "UPDATE seats SET status = 'sold' WHERE seat_id = ?", req.seatId()));
-
             transactionManager.commitTransaction(tx.getId());
             return "Payment " + req.paymentId() + " refunded successfully.";
         } catch (Exception e) {
@@ -205,9 +186,7 @@ public class EventFlowOperationsService {
         }
     }
 
-    /**
-     * Caz de utilizare 6: Actualizare preț locuri disponibile pentru un eveniment
-     */
+
     public String updateEventSeatPrice(UpdateEventPriceRequest req) {
         Transaction tx = transactionManager.beginTransaction();
         Deque<CompensationAction> compensations = new ArrayDeque<>();
@@ -216,7 +195,6 @@ public class EventFlowOperationsService {
             pg.setAutoCommit(true);
             lockManager.acquireLock(tx, new LockResource("events", String.valueOf(req.eventId())), LockType.WRITE);
 
-            // Salvează prețurile vechi pentru compensare
             Map<Long, BigDecimal> oldPrices = new HashMap<>();
             try (PreparedStatement ps = pg.prepareStatement(
                     "SELECT seat_id, price FROM seats WHERE event_id = ? AND status = 'available'")) {
@@ -250,9 +228,6 @@ public class EventFlowOperationsService {
         }
     }
 
-    /**
-     * Caz de utilizare 7: Interogare disponibilitate eveniment + detalii comandă (doar READ locks, fără compensări)
-     */
     public Map<String, Object> getEventAvailability(long eventId, long customerId) {
         Transaction tx = transactionManager.beginTransaction();
         try (Connection pg = postgresProvider.getConnection();
@@ -281,8 +256,6 @@ public class EventFlowOperationsService {
             lockManager.releaseAllLocks(tx);
         }
     }
-
-    // ==================== HELPERS ====================
 
     private void runCompensations(long txId, Deque<CompensationAction> stack, Exception original) {
         while (!stack.isEmpty()) {
