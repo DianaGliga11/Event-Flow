@@ -1,269 +1,287 @@
-# EventFlow — Distributed Event Ticketing System
+EventFlow — Sistem Tranzacțional Distribuit
 
-## 1. Project Overview
+EventFlow este o aplicație Java / Spring Boot dezvoltată ca proiect academic pentru a demonstra implementarea unui motor tranzacțional distribuit custom peste două baze de date relaționale independente (MySQL și PostgreSQL), fără utilizarea framework-urilor tranzacționale automate (@Transactional, JTA sau XA).
 
-**EventFlow** is a distributed event ticketing system developed as part of a Distributed Systems and Concurrency course project.
+Aplicația asigură proprietățile ACID la nivel de aplicație prin:
 
-The application is designed to manage events, customers, ticket orders, payments, seats, and tickets using two independent relational database management systems: PostgreSQL and MySQL.
+controlul concurenței cu Strict 2PL (Two-Phase Locking);
 
-The main objective is to develop a multi-tier application that demonstrates distributed transaction management, concurrency control, transaction recovery, and consistency across multiple databases.
+detecția dinamică a deadlock-urilor cu Wait-For Graph + DFS;
 
-The project is currently in its initial development stage. The database schemas and the basic database connectivity have been configured successfully. The distributed transaction management layer and the application use cases are planned for subsequent development.
+prevenirea deadlock-urilor prin ordonarea resurselor (la cumpărarea multiplă);
 
-## 2. Technologies Used
+atomicitatea și rollback-ul manual prin stivă LIFO de operații compensatorii.
 
-- **Java 21** — primary programming language.
-- **Spring Boot 4.1.1** — application framework.
-- **Gradle** — build and dependency management.
-- **Spring Web MVC** — web application and HTTP request handling.
-- **Thymeleaf** — server-side HTML rendering.
-- **JDBC** — direct database access and SQL execution.
-- **PostgreSQL 18.6** — event, seat, and ticket management.
-- **MySQL** — customer, order, and payment management.
-- **IntelliJ IDEA** — development environment.
+1. Arhitectură și Baze de Date
 
-Spring Data JPA is not currently used. Direct JDBC access is intended to provide explicit control over SQL statements and transaction boundaries, which is important for implementing the required application-level distributed transaction protocol.
+Proiectul urmează o arhitectură pe trei nivele (Web/API, Business & Transaction Engine, Data Access JDBC) și deschide conexiuni JDBC directe (DriverManager.getConnection(...) cu autoCommit = true) către două SGBD-uri distincte:
 
-## 3. System Architecture
+MySQL (date financiare și clienți):
 
-EventFlow follows a multi-tier architecture.
+customers — clienții platformei;
 
-### 3.1. Presentation Layer
+ticket_orders — comenzile de bilete;
 
-The presentation layer will provide the interface through which users can browse events, select seats, purchase tickets, and view their orders.
+payments — plățile asociate comenzilor.
 
-Spring Web MVC and Thymeleaf are included in the project dependencies for this purpose.
+PostgreSQL (evenimente și bilete):
 
-### 3.2. Application Layer
+events — evenimentele disponibile;
 
-The application layer will contain the business logic for event discovery, ticket reservations, order processing, and payment management.
+seats — locurile fiecărui eveniment, prețul și statusul (available / sold);
 
-A custom transaction management component is planned to coordinate operations across PostgreSQL and MySQL.
+tickets — biletele emise pentru locurile rezervate.
 
-### 3.3. Data Layer
+2. Cum s-a procedat — Mecanismele implementate
 
-The data layer consists of two separate relational databases:
+2.1. De ce autoCommit = true?
 
-- **PostgreSQL:** stores event information, available seats, and issued tickets.
-- **MySQL:** stores customer information, ticket orders, and payments.
+Deoarece nu folosim @Transactional sau XA, fiecare interogare SQL se execută și se confirmă imediat pe baza de date respectivă. Astfel, responsabilitatea consistenței, izolării și rollback-ului revine integral codului nostru din aplicație.
 
-Since the databases run independently, foreign key constraints cannot directly enforce relationships between tables located on different database servers. Cross-database consistency will therefore need to be managed by the application.
+2.2. Strict 2PL (Two-Phase Locking)
 
-## 4. Database Design
+Implementat în LockManager, LockResource și LockType:
 
-Six tables have been created successfully across the two databases.
+Orice operație de citire (SELECT) cere un READ lock (partajat între mai multe tranzacții).
 
-### 4.1. PostgreSQL — `eventflow_postgres`
+Orice operație de scriere (INSERT / UPDATE / DELETE) cere un WRITE lock (exclusiv).
 
-#### `events`
+Regula Strict 2PL: tranzacția achiziționează lock-urile pe parcurs și le eliberează pe toate o singură dată, strict în blocul finally, abia după ce a făcut COMMIT sau după ce a terminat toate operațiile compensatorii (ROLLBACK).
 
-Stores the events available in the system.
+2.3. Detecția Deadlock-urilor (Wait-For Graph + DFS)
 
-Main attributes:
+Implementat în WaitForGraph și DeadlockDetectedException:
 
-- `event_id` — primary key generated automatically.
-- `name` — event name.
-- `location` — event location.
-- `event_date` — scheduled date and time.
-- `status` — event status, restricted to `ACTIVE`, `CANCELLED`, or `COMPLETED`.
+Atunci când tranzacția $T_a$ cere un lock deținut de $T_b$, se adaugă o muchie orientată $T_a \rightarrow T_b$ în graful de așteptare.
 
-#### `seats`
+La fiecare așteptare se rulează un algoritm DFS (Depth-First Search) pentru detectarea ciclurilor.
 
-Stores the seats available for each event.
+Dacă apare un ciclu (deadlock), tranzacția curentă este aleasă victimă, se aruncă DeadlockDetectedException, se rulează compensările LIFO, se eliberează lock-urile și cealaltă tranzacție continuă până la COMMIT.
 
-Main attributes:
+2.4. Prevenirea Deadlock-urilor (MultiPurchaseRequest)
 
-- `seat_id` — primary key generated automatically.
-- `event_id` — foreign key referencing `events`.
-- `seat_number` — seat identifier.
-- `price` — ticket price.
-- `status` — availability status, restricted to `AVAILABLE` or `SOLD`.
+La cumpărarea mai multor locuri simultan (POST /api/purchases/multi), lista seatIds este:
 
-A unique constraint on `(event_id, seat_number)` prevents duplicate seat identifiers for the same event.
+deduplicată (.distinct());
 
-#### `tickets`
+sortată crescător (.sorted()) înainte de achiziționarea lock-urilor WRITE.
 
-Stores the tickets issued for reservations.
+Astfel, două cereri concurente care vor aceleași locuri în ordine inversă (de ex. [4, 5] și [5, 4]) vor cere lock-urile în aceeași ordine globală, evitând deadlock-ul.
 
-Main attributes:
+2.5. Atomicitate și Rollback (Stivă LIFO de compensări)
 
-- `ticket_id` — primary key generated automatically.
-- `event_id` — foreign key referencing `events`.
-- `seat_id` — foreign key referencing `seats`.
-- `order_id` — identifier of the corresponding order stored in MySQL.
-- `status` — ticket status, restricted to `ACTIVE` or `CANCELLED`.
-- `created_at` — ticket creation timestamp.
+Folosind interfața funcțională CompensationAction și o stivă ArrayDeque<CompensationAction>:
 
-A unique constraint on `seat_id` prevents multiple ticket records from being created for the same seat.
+Imediat după fiecare operație SQL de scriere reușită, se adaugă pe stivă acțiunea inversă exactă (de ex. după INSERT în ticket_orders se pune DELETE FROM ticket_orders WHERE order_id = ?; după UPDATE seats SET status = 'sold' se pune UPDATE seats SET status = 'available').
 
-The `order_id` column is a logical cross-database reference. It does not have a conventional foreign key because the corresponding order is stored in MySQL.
+În caz de excepție (eroare SQL, constrângere încălcată, deadlock), runCompensations(...) extrage și execută acțiunile în ordine inversă (LIFO), fiecare pe o conexiune nouă cu autoCommit = true.
 
-### 4.2. MySQL — `eventflow_mysql`
+În final, starea ambelor baze de date revine exact la cea dinaintea începerii tranzacției.
 
-#### `customers`
+3. Ce conține proiectul (Structura fișierelor)
 
-Stores customer information.
+Pachetul database (Obligatoriu)
 
-Main attributes:
+MySqlConnection.java & PostgresConnection.java — deschid conexiunile JDBC directe folosind proprietățile din application.properties.
 
-- `customer_id` — automatically generated primary key.
-- `name` — customer name.
-- `email` — unique customer email address.
-- `created_at` — customer creation timestamp.
+DatabaseConnectionTest.java — verifică la pornirea aplicației (CommandLineRunner) conectivitatea către MySQL și PostgreSQL și afișează statusul în consolă.
 
-The unique constraint on `email` prevents duplicate customer email addresses.
+Pachetul transaction (Motorul tranzacțional)
 
-#### `ticket_orders`
+Transaction.java, TransactionManager.java, TransactionStatus.java — gestiunea tranzacțiilor în memorie (AtomicLong pentru ID-uri) și stărilor (ACTIVE, COMMITTED, ABORTED).
 
-Stores ticket purchase orders.
+LockManager.java, LockResource.java, LockType.java — implementarea protocolului Strict 2PL.
 
-Main attributes:
+WaitForGraph.java, DeadlockDetectedException.java — detecția ciclurilor prin DFS.
 
-- `order_id` — automatically generated primary key.
-- `customer_id` — foreign key referencing `customers`.
-- `total_amount` — total order amount.
-- `status` — order status, restricted to `PENDING`, `CONFIRMED`, or `CANCELLED`.
-- `created_at` — order creation timestamp.
+CompensationAction.java — interfața funcțională pentru acțiunile compensatorii.
 
-The foreign key ensures that each order references an existing customer.
+Pachetul purchase (Logica celor 7 cazuri de utilizare + Multi-Purchase)
 
-#### `payments`
+TransactionCoordinator.java — coordonează:
 
-Stores payment records associated with orders.
+purchaseTicket (cumpărare simplă: MySQL + PostgreSQL);
 
-Main attributes:
+purchaseMultipleTickets (cumpărare multiplă cu sortarea ID-urilor).
 
-- `payment_id` — automatically generated primary key.
-- `order_id` — foreign key referencing `ticket_orders`.
-- `amount` — payment amount.
-- `status` — payment status, restricted to `PENDING`, `COMPLETED`, `FAILED`, or `REFUNDED`.
-- `created_at` — payment creation timestamp.
+PurchaseController.java — expune /api/purchases și /api/purchases/multi.
 
-The foreign key ensures that each payment references an existing order.
+EventFlowOperationsService.java — coordonează celelalte cazuri de utilizare:
 
-## 5. Database Connectivity
+cancelTicket (anulare bilet + eliberare loc + anulare comandă);
 
-Dedicated JDBC connection classes have been created in the package:
+swapSeat (schimbare loc pe un bilet activ);
 
-`com.eventflow.eventflow.database`
+transferTicket (transfer bilet și comandă către alt client);
 
-- `PostgresConnection.java` — establishes connections to PostgreSQL.
-- `MySqlConnection.java` — establishes connections to MySQL.
-- `DatabaseConnectionTest.java` — tests connectivity to both databases when the application starts.
+refundPayment (rambursare plată + anulare comandă și bilet + eliberare loc);
 
-The connection classes obtain their configuration from `application.properties` using Spring's `@Value` annotation.
+updateEventSeatPrice (actualizare preț locuri disponibile pentru un eveniment);
 
-The configuration uses separate connection URLs, usernames, and password environment variables for each database. Passwords are not intended to be hardcoded in the source code.
+getEventAvailability (interogare distribuită read-only cu READ locks).
 
-Example configuration:
+EventFlowOperationsController.java — expune endpoint-urile /api/operations/*.
 
-```properties
-spring.application.name=Event Flow
+DTO-uri (record): PurchaseRequest, MultiPurchaseRequest, PurchaseResult, MultiPurchaseResult, CancelTicketRequest, SwapSeatRequest, TransferTicketRequest, RefundPaymentRequest, UpdateEventPriceRequest.
 
-# PostgreSQL
-eventflow.datasource.postgres.url=jdbc:postgresql://localhost:5432/eventflow_postgres
-eventflow.datasource.postgres.username=postgres
-eventflow.datasource.postgres.password=${POSTGRES_PASSWORD}
+Monitorizare și Interfață Web
 
-# MySQL
-eventflow.datasource.mysql.url=jdbc:mysql://localhost:3306/eventflow_mysql
-eventflow.datasource.mysql.username=root
-eventflow.datasource.mysql.password=${MYSQL_PASSWORD}
-```
+TransactionMonitorController.java — endpoint-uri /api/tx-monitor/* pentru monitorizarea lock-urilor active, a grafului de așteptare și simularea unui deadlock între două thread-uri (T1 și T2).
 
-The connection test executes a simple query against each database to verify connectivity and retrieve the current database name.
+src/main/resources/static/index.html — interfață web pentru testarea interactivă a tuturor operațiilor și vizualizarea răspunsurilor JSON în timp real.
 
-**Current status:** successful connections to both `eventflow_postgres` and `eventflow_mysql` have been established.
+Notă: Fișierele de tip CRUD read-only (CustomerController, EventController, OrderController, PaymentController, SeatController, TicketController, serviciile, modelele și repository-urile aferente), precum și TransactionLog / UndoLog, nu sunt necesare pentru motorul tranzacțional distribuit.
 
-## 6. Application Configuration
+4. Endpoint-uri REST
 
-The main application class is:
+Metodă
 
-`com.eventflow.eventflow.EventFlowApplication`
+Endpoint
 
-The project uses Java 21 and Gradle. Spring Boot's automatic single-datasource configuration is excluded because the application manages two separate databases through custom JDBC connection classes.
+Descriere
 
-This setup avoids relying on a single automatically configured datasource and provides a foundation for explicit control over database operations.
+POST
 
-## 7. Planned Features
+/api/purchases
 
-The following use cases are planned for implementation:
+Cumpără un singur bilet (MySQL + PostgreSQL)
 
-1. Browse and search for events.
-2. View event details and available seats.
-3. Register and manage customers.
-4. Create ticket orders.
-5. Reserve seats and issue tickets.
-6. Process and record payments.
-7. View order and ticket status.
-8. Cancel orders and tickets.
+POST
 
-These features are planned and should not be considered fully implemented at the current stage.
+/api/purchases/multi
 
-## 8. Planned Distributed Transaction Management
+Cumpără mai multe bilete simultan (cu sortare seatIds)
 
-A central project requirement is the implementation of a manual application-level distributed transaction involving both databases.
+POST
 
-For example, a ticket purchase may require the following operations:
+/api/operations/cancel-ticket
 
-1. Create an order in MySQL.
-2. Create a payment record in MySQL.
-3. Mark the selected seat as sold in PostgreSQL.
-4. Create a ticket record in PostgreSQL.
-5. Confirm the order after all required operations succeed.
+Anulează bilet, eliberează loc, anulează comandă
 
-The final implementation must coordinate these operations so that failures do not leave the databases in an inconsistent state.
+POST
 
-The planned transaction management component will include:
+/api/operations/swap-seat
 
-- Explicit transaction coordination across both databases.
-- A concurrency control mechanism, such as Strict Two-Phase Locking.
-- An undo log for reversing operations after failure.
-- Commit and rollback handling.
-- Deadlock detection and resolution.
-- Recovery mechanisms for interrupted transactions.
+Schimbă locul unui bilet cu un alt loc available
 
-These components have not yet been implemented. The final design will depend on the transaction protocol selected for the course requirements.
+POST
 
-The implementation will avoid relying on `@Transactional`, JPA transaction management, or an automatic distributed transaction manager for the core distributed transaction logic.
+/api/operations/transfer-ticket
 
-## 9. Current Project Status
+Transferă biletul și comanda către un alt client
 
-| Component | Status |
-|---|---|
-| Java 21 and Gradle setup | Configured |
-| Spring Boot application | Starts successfully |
-| PostgreSQL database | Created |
-| MySQL database | Created |
-| Six database tables | Created |
-| JDBC connection classes | Implemented |
-| Connectivity checks | Implemented |
-| Connection to PostgreSQL | Verified |
-| Connection to MySQL | Verified |
-| Event search functionality | Planned |
-| Ticket purchasing workflow | Planned |
-| Manual distributed transaction manager | Planned |
-| Concurrency control and deadlock handling | Planned |
-| Automated tests | To be developed |
+POST
 
-## 10. Development Setup
+/api/operations/refund-payment
 
-To run the project locally:
+Rambursare plată, anulare comandă și bilet, eliberare loc
 
-1. Install Java 21.
-2. Install and start PostgreSQL 18.6 and MySQL.
-3. Create the `eventflow_postgres` and `eventflow_mysql` databases.
-4. Execute the SQL scripts that define the six tables.
-5. Configure the database credentials through the `POSTGRES_PASSWORD` and `MYSQL_PASSWORD` environment variables.
-6. Open the project in IntelliJ IDEA and allow Gradle to synchronize the dependencies.
-7. Run `EventFlowApplication`.
+POST
 
-The database connection test runs during application startup and prints the connection status of both databases.
+/api/operations/update-price
 
-## 11. Conclusion
+Actualizează prețul locurilor available dintr-un eveniment
 
-EventFlow currently has a working Spring Boot foundation, two independently configured relational databases, and a six-table database schema.
+GET
 
-The next development stage is to implement the application use cases using JDBC, followed by the custom distributed transaction manager and its concurrency control and recovery mechanisms.
+/api/operations/availability?eventId=X&customerId=Y
 
-The project aims to demonstrate how consistency can be maintained across independent databases when a business operation spans multiple transactional resources.
+Interogare disponibilitate (doar READ locks)
+
+GET
+
+/api/tx-monitor/locks/count
+
+Numărul curent de lock-uri active
+
+GET
+
+/api/tx-monitor/wait-for-graph
+
+Graful de așteptare curent
+
+POST
+
+/api/tx-monitor/test/deadlock
+
+Simulează un deadlock între T1 și T2
+
+5. Dificultăți întâmpinate și cum au fost rezolvate
+
+Încălcarea constrângerilor CHECK din MySQL la refund-payment
+
+Problemă: refundPayment a eșuat cu Check constraint 'chk_amount_status' is violated și apoi Check constraint 'chk_order_status' is violated, deoarece încerca să seteze 'cancelled' pe payments și apoi 'refunded' pe ticket_orders.
+
+Cauză: Conform definiției tabelelor (SHOW CREATE TABLE), payments acceptă doar ('pending','completed','failed','refunded'), iar ticket_orders acceptă doar ('pending','confirmed','cancelled').
+
+Rezolvare: Am aliniat statusurile în EventFlowOperationsService.refundPayment(): payments $\rightarrow$ 'refunded', ticket_orders $\rightarrow$ 'cancelled', tickets $\rightarrow$ 'cancelled', seats $\rightarrow$ 'available'.
+
+Constrângerea UNIQUE pe seat_id în PostgreSQL (tickets_seat_id_key)
+
+Problemă: La testarea POST /api/purchases/multi, după crearea comenzii și plății în MySQL și rezervarea locului în PostgreSQL, inserarea biletului a eșuat cu duplicate key value violates unique constraint "tickets_seat_id_key".
+
+Ce a demonstrat: A fost cea mai bună validare reală a rollback-ului — sistemul a rulat automat toate cele 4 acțiuni compensatorii în ordine LIFO (restaurare loc, revenire comandă la 'pending', ștergere plată, ștergere comandă), eliberând lock-urile și lăsând bazele de date curate.
+
+Rezolvare: Pentru testele de succes s-au adăugat locuri noi libere (fără bilete vechi asociate) sau s-au curățat biletele anulate.
+
+Eroare 404 Not Found la apelul din browser
+
+Problemă: La primul test din interfață s-a primit un 404 Not Found HTML.
+
+Cauză: Pagina index.html fusese deschisă direct sau de pe alt port decât serverul Spring Boot (http://localhost:8080/).
+
+Rezolvare: Accesarea aplicației direct la http://localhost:8080/ după pornirea completă a serverului Spring Boot.
+
+Asociere greșită (event_id, seat_id) la testare
+
+Problemă: POST /api/purchases a returnat Seat is not available for this event.
+
+Rezolvare: Verificarea ID-urilor reale generate de auto-increment prin SELECT event_id, seat_id, seat_number, price, status FROM seats WHERE status = 'available' ORDER BY event_id, seat_id;.
+
+Eliminarea claselor nefolosite
+
+Problemă: TransactionLog și UndoLog rămăseseră în proiect după trecerea la ID-uri în memorie (AtomicLong) și compensări LIFO.
+
+Rezolvare: Ștergerea lor pentru a păstra arhitectura simplă și clară.
+
+6. Cum trebuie rulat și testat proiectul
+
+Cerințe preliminare
+
+Java 17+ și Maven (sau IntelliJ IDEA)
+
+Server MySQL pornit și schema cu tabelele customers, ticket_orders, payments
+
+Server PostgreSQL pornit și schema cu tabelele events, seats, tickets
+
+Pașii de pornire
+
+Verifică datele de conectare (url, username, password) pentru MySQL și PostgreSQL în src/main/resources/application.properties.
+
+(Opțional) Populează date de test în ambele baze de date cu scripturile SQL pentru evenimente, locuri 'available' și clienți.
+
+Rulează clasa principală EventFlowApplication.
+
+Confirmă în consolă mesajele:
+
+[SUCCESS] PostgreSQL connected to: ...
+[SUCCESS] MySQL connected to: ...
+
+
+Deschide browserul la http://localhost:8080/.
+
+Teste recomandate pentru demonstrație
+
+Cumpărare simplă (POST /api/purchases): verifică în consolă achiziționarea lock-urilor, crearea comenzii/plății/biletului și Committed.
+
+Multi-Purchase (POST /api/purchases/multi): cumpără 2-3 locuri libere dintr-un singur click; observă sortarea ID-urilor în log-uri.
+
+Rollback real: încearcă un Multi-Purchase cu un loc liber și unul deja vândut — verifică în consolă [ROLLBACK] Running ... compensating actions și că locul liber rămâne 'available'.
+
+Rambursare plată / Anulare bilet: verifică modificarea sincronizată pe MySQL și PostgreSQL.
+
+Update Price: actualizează prețul locurilor 'available' ale unui eveniment.
+
+Detecție Deadlock: apasă butonul Simulează Deadlock de 2-3 ori; vei observa că uneori T1, alteori T2 este aleasă dinamic victimă (ABORTED), iar cealaltă tranzacție face COMMIT.
+
+Verificare curățenie: la final, GET /api/tx-monitor/locks/count trebuie să returneze 0, iar GET /api/tx-monitor/wait-for-graph trebuie să returneze {}.
